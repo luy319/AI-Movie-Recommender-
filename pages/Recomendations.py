@@ -1,15 +1,29 @@
+from concurrent.futures import ThreadPoolExecutor
 
 import streamlit as st
 import pandas as pd
 
-from model.recommender import recommendation
-from model.recommender import update_preference
+from model.recommender import recommendation, update_preference
 from model.posters import fetch_poster
+from model.theme import apply_theme
 
 
-# ============================================================
+def fetch_posters_parallel(titles):
+    """
+    Fetches posters for several movies at once instead of one
+    at a time. Since fetch_poster() is just waiting on network
+    I/O, running these concurrently turns "sum of every request's
+    wait time" into roughly "the slowest single request's wait
+    time" - the biggest single speed win for this page.
+    """
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(fetch_poster, titles))
+
+    return dict(zip(titles, results))
+
+
 # PAGE SETTINGS
-# ============================================================
 
 st.set_page_config(
     page_title="Movie Recommendations",
@@ -17,13 +31,16 @@ st.set_page_config(
     layout="wide"
 )
 
+apply_theme()
 
-# ============================================================
+
 # SESSION STATE
-# ============================================================
-
-# Store recommendations so they remain visible
-# when the page reruns after a button click.
+#
+# preference_scores and shown_movies live ONLY here, in
+# st.session_state. They're passed into recommendation() and
+# update_preference() as arguments each time, so every browser
+# session has its own isolated data - no more Customer B
+# inheriting Customer A's likes.
 
 if "recommendations" not in st.session_state:
     st.session_state.recommendations = None
@@ -38,120 +55,44 @@ if "shown_movies" not in st.session_state:
     st.session_state.shown_movies = set()
 
 
-# ============================================================
 # LOAD DATA
-# ============================================================
+#
+# Cached so this only reads from disk once per session instead
+# of on every single button click (Streamlit reruns the whole
+# script on every interaction).
 
-movies_df = pd.read_csv("data/movies.csv")
-ratings_df = pd.read_csv("data/ratings.csv")
-
-
-# ============================================================
-# CUSTOM STYLING
-# ============================================================
-
-st.markdown(
-    """
-    <style>
-
-    .stApp {
-        background-color: #F5FFF8;
-    }
-
-    h1 {
-        color: #0B6E4F;
-    }
-
-    h2 {
-        color: #2E8B57;
-    }
-
-    .movie-card {
-        background-color: #E8F5E9;
-        padding: 15px;
-        border-radius: 12px;
-        border-left: 6px solid #2E8B57;
-        margin-bottom: 10px;
-        font-size: 18px;
-        color: #1B4332;
-        font-weight: bold;
-    }
-
-    div.stButton > button {
-        background-color: #2E8B57;
-        color: white;
-        border-radius: 10px;
-        padding: 10px 25px;
-        font-weight: bold;
-        border: none;
-    }
-
-    div.stButton > button:hover {
-        background-color: #1B5E20;
-        color: white;
-    }
-
-    </style>
-    """,
-    unsafe_allow_html=True
-)
+@st.cache_data
+def load_data():
+    movies = pd.read_csv("data/movies.csv")
+    ratings = pd.read_csv("data/ratings.csv")
+    return movies, ratings
 
 
-# ============================================================
+movies_df, ratings_df = load_data()
+
+
 # TITLE
-# ============================================================
 
 st.title("Movie Recommendations")
-
 st.subheader("Choose your favourite genre")
-
 st.divider()
 
 
-# ============================================================
-# CALCULATE AVERAGE MOVIE RATINGS
-# ============================================================
+# AVERAGE RATINGS + COUNTS
 
 average_ratings = (
-    ratings_df
-    .groupby("movieId")["rating"]
-    .mean()
-    .reset_index()
+    ratings_df.groupby("movieId")["rating"].mean().reset_index()
 )
-
-
-# ============================================================
-# CALCULATE NUMBER OF RATINGS
-# ============================================================
 
 rating_counts = (
-    ratings_df
-    .groupby("movieId")
-    .size()
-    .reset_index(name="rating_count")
+    ratings_df.groupby("movieId").size().reset_index(name="rating_count")
 )
 
-
-# ============================================================
-# MERGE RATINGS WITH MOVIE DATA
-# ============================================================
-
-movies_df = movies_df.merge(
-    average_ratings,
-    on="movieId",
-    how="left"
-)
-
-movies_df = movies_df.merge(
-    rating_counts,
-    on="movieId",
-    how="left"
-)
+movies_df = movies_df.merge(average_ratings, on="movieId", how="left")
+movies_df = movies_df.merge(rating_counts, on="movieId", how="left")
 
 
-# ============================================================
 # GENRE SELECTION
-# ============================================================
 
 genres = sorted(
     {
@@ -161,134 +102,57 @@ genres = sorted(
     }
 )
 
-
-selected_genre = st.selectbox(
-    "Select a Genre",
-    genres
-)
+selected_genre = st.selectbox("Select a Genre", genres)
 
 
-# ============================================================
-# FILTER MOVIES BY GENRE
-# ============================================================
-
-# IMPORTANT:
-# The recommendation model only uses movies
-# that have at least 10 ratings.
-#
-# Therefore, we also filter this page to show
-# only movies with at least 10 ratings.
+# FILTER BY GENRE + MINIMUM RATINGS
 
 genre_movies = movies_df[
-    (
-        movies_df["genres"].str.contains(
-            selected_genre,
-            regex=False
-        )
-    )
-    &
-    (
-        movies_df["rating_count"] >= 10
-    )
+    (movies_df["genres"].str.contains(selected_genre, regex=False))
+    & (movies_df["rating_count"] >= 10)
 ]
 
-
-# ============================================================
-# SELECT TOP 5 MOVIES
-# ============================================================
-
 top_movies = (
-    genre_movies
-    .sort_values(
-        by="rating",
-        ascending=False
-    )
-    .head(5)
+    genre_movies.sort_values(by="rating", ascending=False).head(5)
 )
-
 
 st.divider()
-
-
-# ============================================================
-# DISPLAY TOP MOVIES
-# ============================================================
-
-st.subheader(
-    "Top Rated Movies in this Genre"
-)
-
+st.subheader("Top Rated Movies in this Genre")
 
 cols = st.columns(5)
+movie_titles = top_movies["title"].tolist()
+poster_lookup = fetch_posters_parallel(movie_titles)
 
-movie_titles = []
+FALLBACK_POSTER = "https://placehold.co/300x445?text=No+Poster"
 
-
-for col, (_, row) in zip(
-    cols,
-    top_movies.iterrows()
-):
-
-    movie = row["title"]
-
-    movie_titles.append(movie)
+for col, movie in zip(cols, movie_titles):
 
     with col:
-
-        poster = fetch_poster(movie)
-
-        if poster:
-
-            st.image(
-                poster,
-                use_container_width=True
-            )
-
+        st.image(
+            poster_lookup.get(movie) or FALLBACK_POSTER,
+            use_container_width=True
+        )
         st.caption(movie)
 
-
-# ============================================================
-# CHECK IF MOVIES ARE AVAILABLE
-# ============================================================
-
 if len(movie_titles) == 0:
-
     st.warning(
         "There are not enough movies with at least "
         "10 ratings in this genre."
     )
-
     st.stop()
-
 
 st.divider()
 
-
-# ============================================================
-# MOVIE SELECTION
-# ============================================================
-
 selected_movie = st.selectbox(
-    "Choose one of the movies above",
-    movie_titles
+    "Choose one of the movies above", movie_titles
 )
-
-
-# ============================================================
-# NUMBER OF RECOMMENDATIONS
-# ============================================================
 
 number_of_movies = st.slider(
-    "Number of Recommendations",
-    min_value=5,
-    max_value=20,
-    value=10
+    "Number of Recommendations", min_value=2, max_value=10, value=5
 )
 
 
-# ============================================================
 # GENERATE RECOMMENDATIONS
-# ============================================================
 
 if st.button("Get Recommendations"):
 
@@ -296,196 +160,88 @@ if st.button("Get Recommendations"):
 
     st.session_state.recommendations = recommendation(
         selected_movie,
-        number_of_movies
+        number_of_movies,
+        preference_scores=st.session_state.preference_scores,
+        shown_movies=st.session_state.shown_movies,
     )
 
     st.rerun()
 
 
-# ============================================================
 # DISPLAY RECOMMENDATIONS
-# ============================================================
 
 if st.session_state.recommendations is not None:
 
-    recommendations = (
-        st.session_state.recommendations
-    )
-
-
-    # ========================================================
-    # CHECK FOR ERROR
-    # ========================================================
+    recommendations = st.session_state.recommendations
 
     if isinstance(recommendations, str):
 
         st.error(recommendations)
 
-
     else:
 
         st.divider()
+        st.subheader("Recommended Movies")
+        st.write("Rate the movies to help improve your future recommendations.")
 
-        st.subheader(
-            "Recommended Movies"
+        rec_poster_lookup = fetch_posters_parallel(
+            recommendations.index.tolist()
         )
-
-        st.write(
-            "Rate the movies to help improve "
-            "your future recommendations."
-        )
-
-
-        # ====================================================
-        # DISPLAY EACH RECOMMENDED MOVIE
-        # ====================================================
 
         for movie, row in recommendations.iterrows():
 
             cols = st.columns([2, 1, 1])
 
-
-            # ------------------------------------------------
-            # POSTER
-            # ------------------------------------------------
-
             with cols[0]:
-
-                poster = fetch_poster(movie)
-
-                if poster:
-
-                    st.image(
-                        poster,
-                        width=180
-                    )
-
-
-            # ------------------------------------------------
-            # MOVIE INFORMATION
-            # ------------------------------------------------
+                st.image(
+                    rec_poster_lookup.get(movie) or FALLBACK_POSTER,
+                    width=180
+                )
 
             with cols[1]:
-
-                st.markdown(
-                    f"**{movie}**"
-                )
-
-                st.caption(
-                    f"Strategy: {row['strategy']}"
-                )
-
-                st.caption(
-                    f"Similarity: "
-                    f"{row['similarity']:.3f}"
-                )
-
-
-            # ------------------------------------------------
-            # FEEDBACK
-            # ------------------------------------------------
+                st.markdown(f"**{movie}**")
+                st.caption(f"Strategy: {row['strategy']}")
+                st.caption(f"Similarity: {row['similarity']:.3f}")
 
             with cols[2]:
 
                 st.write("Your feedback")
 
-
-                like_button = st.button(
-                    "Like",
-                    key=f"like_{movie}"
-                )
-
-
-                dislike_button = st.button(
-                    "Dislike",
-                    key=f"dislike_{movie}"
-                )
-
-
-                # --------------------------------------------
-                # LIKE
-                # --------------------------------------------
+                like_button = st.button("Like", key=f"like_{movie}")
+                dislike_button = st.button("Dislike", key=f"dislike_{movie}")
 
                 if like_button:
-
                     update_preference(
-                        movie,
-                        True
+                        st.session_state.preference_scores, movie, True
                     )
-
-                    st.session_state.preference_scores[
-                        movie
-                    ] = (
-                        st.session_state.preference_scores.get(
-                            movie,
-                            0
-                        ) + 1
-                    )
-
-                    st.success(
-                        "Preference recorded."
-                    )
-
-
-                # --------------------------------------------
-                # DISLIKE
-                # --------------------------------------------
+                    st.rerun()
 
                 if dislike_button:
-
                     update_preference(
-                        movie,
-                        False
+                        st.session_state.preference_scores, movie, False
                     )
-
-                    st.session_state.preference_scores[
-                        movie
-                    ] = (
-                        st.session_state.preference_scores.get(
-                            movie,
-                            0
-                        ) - 1
-                    )
-
-                    st.warning(
-                        "Preference recorded."
-                    )
-
+                    st.rerun()
 
             st.divider()
 
+        st.subheader("Ready for a new set?")
 
-        # ====================================================
-        # UPDATE RECOMMENDATIONS
-        # ====================================================
-
-        st.subheader(
-            "Ready for a new set?"
-        )
-
-
-        if st.button(
-            "Update Recommendations"
-        ):
+        if st.button("Update Recommendations"):
 
             new_recommendations = recommendation(
                 st.session_state.selected_movie,
-                number_of_movies
+                number_of_movies,
+                preference_scores=st.session_state.preference_scores,
+                shown_movies=st.session_state.shown_movies,
             )
 
-            st.session_state.recommendations = (
-                new_recommendations
-            )
-
+            st.session_state.recommendations = new_recommendations
             st.rerun()
 
 
-# ============================================================
 # RESET SESSION
-# ============================================================
 
 st.divider()
-
 
 if st.button("Start New Session"):
 
@@ -494,9 +250,5 @@ if st.button("Start New Session"):
     st.session_state.preference_scores = {}
     st.session_state.shown_movies = set()
 
-    st.success(
-        "New customer session started."
-    )
-
+    st.success("New customer session started.")
     st.rerun()
-

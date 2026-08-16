@@ -1,47 +1,27 @@
 # recommender.py
 
-import random
 import pandas as pd
-import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 
 
-
 # 1. LOAD DATA
-
 
 movies = pd.read_csv("data/movies.csv")
 ratings = pd.read_csv("data/ratings.csv")
 
 
-
 # 2. PREPARE DATA
 
-
-# Merge ratings with movie information
-df = pd.merge(
-    ratings,
-    movies,
-    on="movieId"
-)
-
-# Remove timestamp because it is not needed
+df = pd.merge(ratings, movies, on="movieId")
 df = df.drop(columns=["timestamp"])
-
 
 # Keep movies that have at least 10 ratings
 movie_counts = df["title"].value_counts()
+popular_movies = movie_counts[movie_counts >= 10].index
+df_cleaned = df[df["title"].isin(popular_movies)]
 
-popular_movies = movie_counts[
-    movie_counts >= 10
-].index
 
-df_cleaned = df[
-    df["title"].isin(popular_movies)
-]
-
-# 3. CREATE USER-MOVIE MATRIX
-
+# 3. USER-MOVIE MATRIX
 
 user_movie_matrix = df_cleaned.pivot_table(
     index="userId",
@@ -49,17 +29,12 @@ user_movie_matrix = df_cleaned.pivot_table(
     values="rating"
 ).fillna(0)
 
-
-# Transpose so that movies become rows
 movie_user_matrix = user_movie_matrix.T
 
 
-# 4. CALCULATE COSINE SIMILARITY
+# 4. COSINE SIMILARITY
 
-
-movie_similarity = cosine_similarity(
-    movie_user_matrix
-)
+movie_similarity = cosine_similarity(movie_user_matrix)
 
 movie_similarity_df = pd.DataFrame(
     movie_similarity,
@@ -68,300 +43,152 @@ movie_similarity_df = pd.DataFrame(
 )
 
 
-# 5. USER PREFERENCES
-
-
-
-preference_scores = {}
-
-
-# 6. MOVIES ALREADY SHOWN
-
-
-# Keeps track of movies already shown to the current user.
+# 5. UPDATE USER PREFERENCE
 #
-# This prevents the system from repeatedly showing:
-#
-# Action -> John Wick
-# Action -> John Wick
-# Action -> John Wick
-#
+# IMPORTANT: this no longer keeps its own internal dict.
+# The caller (Streamlit page) owns the dict — usually
+# st.session_state.preference_scores — and passes it in.
+# That way each browser session has its own isolated scores,
+# and there's only ONE copy of the data (no drift between
+# "what the model uses" and "what the UI shows").
 
-
-shown_movies = set()
-
-
-
-# 7. UPDATE USER PREFERENCE
-
-
-def update_preference(movie_title, liked):
+def update_preference(preference_scores, movie_title, liked):
     """
-    Update the user's preference for a movie.
+    Update the preference score for a movie inside the
+    caller-provided preference_scores dict, and return it.
 
-    liked = True:
-        User liked the movie.
+    liked = True  -> score +1
+    liked = False -> score -1
 
-    liked = False:
-        User disliked the movie.
-
-    Preference scores are limited between -3 and +3.
+    Score is clamped between -3 and +3.
     """
 
-    current_score = preference_scores.get(
-        movie_title,
-        0
-    )
+    current_score = preference_scores.get(movie_title, 0)
+    current_score += 1 if liked else -1
+    preference_scores[movie_title] = max(-3, min(3, current_score))
 
-    if liked:
-        current_score += 1
-    else:
-        current_score -= 1
-
-    preference_scores[movie_title] = max(
-        -3,
-        min(3, current_score)
-    )
+    return preference_scores
 
 
-
-# 8. RESET USER SESSION
-
-
-def reset_preferences():
-    """
-    Reset the current user's preferences and
-    previously shown movies.
-
-    Useful when a completely new customer starts.
-    """
-
-    global preference_scores
-    global shown_movies
-
-    preference_scores = {}
-    shown_movies = set()
-
-
-
-# 9. RECOMMENDATION FUNCTION
-
+# 6. RECOMMENDATION FUNCTION
 
 def recommendation(
     movie_title,
     n=10,
-    exploration_rate=0.20
+    preference_scores=None,
+    shown_movies=None,
+    exploration_rate=0.80
 ):
     """
-    Generates movie recommendations using:
+    Generates movie recommendations using cosine similarity,
+    exploitation/exploration, and user preference feedback.
 
-    - Cosine similarity
-    - Exploitation
-    - Exploration
-    - User preference feedback
-    - Previously shown movie filtering
-
-    Default:
-
-        80% exploitation
-        20% exploration
-
-    The exploration rate is controlled between
-    10% and 40%.
-
-    This prevents the system from eventually becoming
-    100% exploration.
+    preference_scores and shown_movies should be passed in from
+    the caller's session state so they're per-user, not global.
     """
 
-   
+    if preference_scores is None:
+        preference_scores = {}
+    if shown_movies is None:
+        shown_movies = set()
+
     # CHECK MOVIE
-   
-
     if movie_title not in movie_similarity_df.index:
-
         return "MOVIE NOT FOUND."
 
-
-  
     # CHECK NUMBER OF RECOMMENDATIONS
-   
-
-    if n < 5 or n > 20:
-
+    # (matches the Streamlit slider's actual range of 2-10)
+    if n < 2 or n > 10:
         return (
             "INVALID: Please choose between "
-            "5 and 20 recommendations."
+            "2 and 10 recommendations."
         )
 
-
- 
     # CONTROL EXPLORATION RATE
-   
+    exploration_rate = max(0.10, min(0.90, exploration_rate))
 
-    # Never allow exploration to become too small
-    # or too large.
-
-    exploration_rate = max(
-        0.10,
-        min(0.40, exploration_rate)
-    )
-
-
-  
     # GET COSINE SIMILARITY
-  
-    similar_scores = movie_similarity_df[
-        movie_title
-    ]
+    similar_scores = movie_similarity_df[movie_title]
+    sorted_scores = similar_scores.sort_values(ascending=False)
+    sorted_scores = sorted_scores.drop(movie_title)
 
-    sorted_scores = similar_scores.sort_values(
-        ascending=False
-    )
-
-
-    # Remove the movie the user selected
-
-    sorted_scores = sorted_scores.drop(
-        movie_title
-    )
-
-
-   
     # REMOVE MOVIES ALREADY SHOWN
-   
-
     available_movies = sorted_scores[
         ~sorted_scores.index.isin(shown_movies)
     ]
 
-
-    # If there aren't enough unseen movies,
-    # allow previously shown movies again.
-
+    # If there aren't enough unseen movies, allow repeats again.
     if len(available_movies) < n:
-
         available_movies = sorted_scores
 
-
-  
-    # CALCULATE EXPLOITATION / EXPLORATION
-    
-
-    n_explore = max(
-        1,
-        int(n * exploration_rate)
-    )
-
+    # EXPLOITATION / EXPLORATION SPLIT
+    n_explore = max(1, int(n * exploration_rate))
     n_exploit = n - n_explore
 
-
-  
-    # EXPLOITATION
-   
-
-    # Choose movies with the highest similarity.
-
     exploitation = (
-        available_movies
-        .head(n_exploit)
-        .to_frame(name="similarity")
+        available_movies.head(n_exploit).to_frame(name="similarity")
     )
-
     exploitation["strategy"] = "Exploitation"
 
+    # BACKFILL EXPLOITATION IF THE POOL CAME UP SHORT
+    #
+    # As shown_movies grows over a session, available_movies can
+    # shrink below n_exploit even though exploration still pulls
+    # its full share separately. Without this, exploitation
+    # silently loses items while exploration doesn't, and the
+    # ratio drifts toward "more exploration than exploitation."
+    # Top up from the FULL similarity ranking (ignoring the
+    # shown-movies filter) so exploitation always gets its share.
+    if len(exploitation) < n_exploit:
 
-   
-    # EXPLORATION
-   
+        backfill_needed = n_exploit - len(exploitation)
 
-    # Instead of choosing completely random movies,
-    # choose from a lower-ranked but still relevant pool.
+        backfill_candidates = sorted_scores[
+            ~sorted_scores.index.isin(exploitation.index)
+        ].head(backfill_needed)
+
+        backfill_df = backfill_candidates.to_frame(name="similarity")
+        backfill_df["strategy"] = "Exploitation"
+
+        exploitation = pd.concat([exploitation, backfill_df])
 
     exploration_pool = available_movies.iloc[
-        n_exploit:min(
-            len(available_movies),
-            n_exploit + 50
-        )
+        n_exploit:min(len(available_movies), n_exploit + 50)
     ]
 
-
     if len(exploration_pool) > 0:
-
-        number_to_sample = min(
-            n_explore,
-            len(exploration_pool)
-        )
-
+        number_to_sample = min(n_explore, len(exploration_pool))
         exploration = exploration_pool.sample(
-            n=number_to_sample,
-            replace=False
+            n=number_to_sample, replace=False
         )
-
     else:
+        exploration = pd.Series(dtype=float)
 
-        exploration = pd.Series(
-            dtype=float
-        )
-
-
-    exploration = exploration.to_frame(
-        name="similarity"
-    )
-
+    exploration = exploration.to_frame(name="similarity")
     exploration["strategy"] = "Exploration"
 
-
-    # COMBINE
-  
-
-    recommendations = pd.concat(
-        [
-            exploitation,
-            exploration
-        ]
-    )
-
+    # COMBINE (drop any accidental duplicate titles, keep first)
+    recommendations = pd.concat([exploitation, exploration])
+    recommendations = recommendations[
+        ~recommendations.index.duplicated(keep="first")
+    ]
 
     # APPLY USER PREFERENCE
-   
-
-    recommendations["preference_score"] = (
-        recommendations.index.map(
-            lambda movie:
-            preference_scores.get(movie, 0)
-        )
+    recommendations["preference_score"] = recommendations.index.map(
+        lambda movie: preference_scores.get(movie, 0)
     )
-
-
-    
-    # FINAL SCORE
-   
 
     recommendations["final_score"] = (
         recommendations["similarity"]
-        +
-        recommendations["preference_score"] * 0.05
+        + recommendations["preference_score"] * 0.05
     )
-
-    # SORT
-   
 
     recommendations = recommendations.sort_values(
-        by="final_score",
-        ascending=False
+        by="final_score", ascending=False
     )
 
-
-   
-    # RECORD SHOWN MOVIES
-  
-
+    # RECORD SHOWN MOVIES (mutates the caller's set in place)
     for movie in recommendations.index:
-
         shown_movies.add(movie)
-
-
-    # RETURN
-   
 
     return recommendations.head(n)

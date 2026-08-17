@@ -4,23 +4,6 @@ Overview
 The project has two main parts:
 Backend (model/) - trains a movie-similarity model from user rating data, generates recommendations using a mix of exploitation (confident picks) and exploration (less certain but relevant picks), and evaluates model accuracy against a random baseline.
 Frontend (app.py, pages/) - a Streamlit interface where users browse movies, get recommendations, and give feedback (like/dislike) that adjusts future suggestions within their session.
-Project Structure
-Movie-recommender/
-├── app.py                      # Home page
-├── pages/
-│   └── Recomendations.py       # Recommendation interface
-├── model/
-│   ├── recommender.py          # Cosine similarity + exploration/exploitation
-│   ├── posters.py              # Fetches movie posters from TMDb
-│   ├── theme.py                # Shared UI styling
-│   ├── train_model.py          # Backend: builds & evaluates the similarity model
-│   └── evaluation.py           # Backend: measures Precision@10 vs. random baseline
-├── data/
-│   ├── movies.csv
-│   └── ratings.csv
-├── .streamlit/
-│   └── secrets.toml            # TMDb API key 
-└── requirements.txt
 
 Setup / Installation
 1. Clone the repository
